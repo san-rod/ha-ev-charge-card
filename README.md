@@ -7,6 +7,7 @@ One borderless Home Assistant card for charging an electric car:
 - **Alerts**: not plugged in, stop time comes first, target lowered by the stop time.
 - **Monthly cost** in kWh and € (this month, estimate for the whole month, last month) from a Utility Meter helper.
 - English and Portuguese, chosen from your Home Assistant language. No external dependencies.
+- Also includes the **EV Monthly Cost Card** (see below).
 
 ## Installation
 
@@ -44,3 +45,19 @@ price: 0.24                                      # € per kWh
 Only `battery` and `target` are required. Each part of the card appears only when its entities are set. Leave `title` empty to hide it.
 
 The monthly cost needs a **Utility Meter** helper (Settings → Devices & services → Helpers → Create helper → Utility Meter) on your charger's energy sensor (kWh), with **Meter reset cycle: Monthly**. The month estimate appears from the 3rd day of the month.
+
+## EV Monthly Cost Card
+
+A second card in the same file: energy per month as bars, with the cost in € above each bar. It reads the sensor's long-term statistics directly, so it also shows the months before you installed it. No helper needed.
+
+```yaml
+type: custom:ev-monthly-cost-card
+title: Charging per month
+entity: sensor.charger_energy    # required: energy sensor in kWh (total / total_increasing)
+price: 0.24                      # € per kWh
+months: 12                       # optional, default 12
+```
+
+- The current month has a dashed outline because it is still in progress.
+- Tap a bar to see that month's kWh and cost at the top. Tap it again to go back to the total.
+- Numbers follow your Home Assistant number format.

@@ -3,9 +3,10 @@
  * One borderless card: battery, time to target, a single bar that shows the
  * battery level and the draggable "stop charging at" target, alerts and the
  * monthly charging cost.
+ * Also: EV Monthly Cost Card (kWh per month with the cost in € above each bar).
  * No external dependencies.
  */
-const EVC_VERSION = '0.1.0';
+const EVC_VERSION = '0.3.0';
 
 const EVC_STRINGS = {
   en: {
@@ -593,4 +594,325 @@ if (!customElements.get('ev-charge-card')) {
     documentationURL: 'https://github.com/san-rod/ha-ev-charge-card',
   });
   console.info(`%c EV-CHARGE-CARD %c ${EVC_VERSION} `, 'background:#43a047;color:#fff;font-weight:600', 'background:#333;color:#fff');
+}
+
+// ===================================================================
+// EV Monthly Cost Card: kWh per month from an energy sensor's
+// long-term statistics, with the cost in € above each bar.
+// ===================================================================
+
+const EVM_STRINGS = {
+  en: {
+    title: 'Charging per month',
+    last: 'Last {n} months',
+    at_price: 'At {p}/kWh',
+    tap: 'Tap a bar for details',
+    loading: 'Loading…',
+    no_stats: 'This sensor has no long-term statistics. It needs a state class (total or total_increasing).',
+    error: 'Could not load the statistics',
+  },
+  pt: {
+    title: 'Carregamento por mês',
+    last: 'Últimos {n} meses',
+    at_price: 'A {p}/kWh',
+    tap: 'Toca numa barra para ver o detalhe',
+    loading: 'A carregar…',
+    no_stats: 'Este sensor não tem estatísticas de longo prazo. Precisa de uma state class (total ou total_increasing).',
+    error: 'Não foi possível carregar as estatísticas',
+  },
+};
+
+// Same mapping Home Assistant uses for its "Number format" profile setting.
+function evcNumberLocale(hass) {
+  const lang = hass?.locale?.language || hass?.language || 'en';
+  switch (hass?.locale?.number_format) {
+    case 'comma_decimal':
+      return ['en-US', 'en'];
+    case 'decimal_comma':
+      return ['de', 'es', 'it'];
+    case 'space_comma':
+      return ['fr', 'sv', 'cs'];
+    case 'system':
+      return undefined;
+    default:
+      return lang;
+  }
+}
+
+function evcNiceStep(x) {
+  if (!(x > 0)) return 1;
+  const p = Math.pow(10, Math.floor(Math.log10(x)));
+  const f = x / p;
+  return (f <= 1 ? 1 : f <= 2 ? 2 : f <= 5 ? 5 : 10) * p;
+}
+
+class EvMonthlyCostCard extends HTMLElement {
+  constructor() {
+    super();
+    this.attachShadow({ mode: 'open' });
+    this._data = null;
+    this._err = null;
+    this._sel = null;
+    this._fetchedAt = 0;
+    this.shadowRoot.addEventListener('click', (ev) => {
+      const col = ev.target.closest && ev.target.closest('[data-i]');
+      if (!col) return;
+      const i = +col.dataset.i;
+      this._sel = this._sel === i ? null : i;
+      this._render();
+    });
+  }
+
+  static getStubConfig(hass) {
+    const states = (hass && hass.states) || {};
+    const id = Object.keys(states).find((e) => e.startsWith('sensor.') && states[e].attributes.device_class === 'energy');
+    return { entity: id || 'sensor.charger_energy', price: 0.24 };
+  }
+
+  static getConfigForm() {
+    const labels = { title: 'Title', entity: 'Energy sensor (kWh)', price: 'Price per kWh (€)', months: 'Months to show' };
+    return {
+      schema: [
+        { name: 'title', selector: { text: {} } },
+        { name: 'entity', required: true, selector: { entity: { domain: 'sensor' } } },
+        { name: 'price', selector: { number: { min: 0, max: 5, step: 0.001, mode: 'box' } } },
+        { name: 'months', selector: { number: { min: 3, max: 24, step: 1, mode: 'box' } } },
+      ],
+      computeLabel: (s) => labels[s.name],
+    };
+  }
+
+  setConfig(config) {
+    if (!config || !config.entity) throw new Error('Set "entity" to your energy sensor (kWh)');
+    const old = this._config;
+    this._config = { months: 12, ...config };
+    if (!old || old.entity !== config.entity || old.months !== config.months) {
+      this._data = null;
+      this._err = null;
+      this._sel = null;
+      this._fetchedAt = 0;
+      if (this._hass) this._fetch();
+    }
+    this._render();
+  }
+
+  set hass(hass) {
+    const first = !this._hass;
+    this._hass = hass;
+    if (Date.now() - this._fetchedAt > 10 * 60000) this._fetch();
+    if (first) this._render();
+  }
+
+  connectedCallback() {
+    this._timer = setInterval(() => this._fetch(), 10 * 60000);
+  }
+
+  disconnectedCallback() {
+    clearInterval(this._timer);
+  }
+
+  getCardSize() {
+    return 5;
+  }
+
+  getGridOptions() {
+    return { columns: 12, min_columns: 6 };
+  }
+
+  _t(key, vars = {}) {
+    const lang = ((this._hass && (this._hass.locale?.language || this._hass.language)) || 'en').slice(0, 2);
+    let s = (EVM_STRINGS[lang] || EVM_STRINGS.en)[key] ?? EVM_STRINGS.en[key] ?? key;
+    for (const [k, v] of Object.entries(vars)) s = s.replace(`{${k}}`, v);
+    return s;
+  }
+
+  _months() {
+    return Math.max(1, Math.min(36, parseInt(this._config.months, 10) || 12));
+  }
+
+  async _fetch() {
+    if (!this._hass || !this._config || this._busy) return;
+    this._busy = true;
+    this._fetchedAt = Date.now();
+    const id = this._config.entity;
+    const now = new Date();
+    const n = this._months();
+    const months = [];
+    for (let k = n - 1; k >= 0; k--) months.push(new Date(now.getFullYear(), now.getMonth() - k, 1));
+    try {
+      const res = await this._hass.callWS({
+        type: 'recorder/statistics_during_period',
+        start_time: months[0].toISOString(),
+        statistic_ids: [id],
+        period: 'month',
+        types: ['change'],
+        units: { energy: 'kWh' },
+      });
+      const rows = (res && res[id]) || [];
+      const byMonth = {};
+      for (const r of rows) {
+        const t = typeof r.start === 'number' ? r.start : Date.parse(r.start);
+        // +2 days so a month that starts at midnight server time still lands in the right month here.
+        const d = new Date(t + 2 * 86400000);
+        const key = `${d.getFullYear()}-${d.getMonth()}`;
+        byMonth[key] = (byMonth[key] || 0) + (Number(r.change) || 0);
+      }
+      this._data = months.map((m) => ({ date: m, kwh: Math.max(0, byMonth[`${m.getFullYear()}-${m.getMonth()}`] || 0) }));
+      this._err = rows.length ? null : 'no_stats';
+    } catch (e) {
+      console.warn('ev-monthly-cost-card:', e);
+      this._err = 'error';
+    }
+    this._busy = false;
+    this._render();
+  }
+
+  _render() {
+    const c = this._config;
+    if (!c) return;
+    const lang = this._hass?.locale?.language || this._hass?.language || 'en';
+    const loc = evcNumberLocale(this._hass);
+    const price = c.price !== undefined && c.price !== null && c.price !== '' ? parseFloat(c.price) : NaN;
+    const hasPrice = Number.isFinite(price);
+    const num = (v, d) => {
+      try {
+        return v.toLocaleString(loc, { minimumFractionDigits: d, maximumFractionDigits: d });
+      } catch (e) {
+        return v.toFixed(d);
+      }
+    };
+    const eur = (v, short) => {
+      const opts = short
+        ? { minimumFractionDigits: 0, maximumFractionDigits: v < 10 ? 1 : 0 }
+        : { minimumFractionDigits: 2, maximumFractionDigits: 2 };
+      try {
+        return new Intl.NumberFormat(loc, { style: 'currency', currency: 'EUR', ...opts }).format(v);
+      } catch (e) {
+        return '€' + v.toFixed(short ? 0 : 2);
+      }
+    };
+    const title = c.title === undefined ? this._t('title') : c.title;
+
+    let body;
+    if (this._err) {
+      body = `<div class="msg">${this._t(this._err)}</div>`;
+    } else if (!this._data) {
+      body = `<div class="msg">${this._t('loading')}</div>`;
+    } else {
+      const data = this._data;
+      const maxV = Math.max(...data.map((d) => d.kwh), 1);
+      const step = evcNiceStep(maxV / 4);
+      const top = Math.ceil(maxV / step) * step;
+      const ticks = [];
+      for (let v = 0; v <= top + step / 2; v += step) ticks.push(v);
+
+      const grid = ticks.map((v) => `<div class="gl" style="bottom:${(v / top) * 100}%"></div>`).join('');
+      const ylab = ticks.map((v) => `<span style="bottom:${(v / top) * 100}%">${num(v, step < 1 ? 1 : 0)}</span>`).join('');
+      const cols = data
+        .map((d, i) => {
+          const h = (d.kwh / top) * 100;
+          const label = d.kwh < 0.05 ? '' : hasPrice ? eur(d.kwh * price, true) : num(d.kwh, 0);
+          const cls = [i === data.length - 1 ? 'cur' : '', this._sel === i ? 'sel' : ''].join(' ');
+          return `<div class="col ${cls}" data-i="${i}">
+              <div class="bar" style="height:${h}%"></div>
+              <div class="lbl" style="bottom:calc(${h}% + 3px)">${label}</div>
+            </div>`;
+        })
+        .join('');
+      const xlab = data
+        .map((d) => `<span>${d.date.toLocaleString(lang, { month: 'short' }).replace('.', '')}</span>`)
+        .join('');
+
+      let detail;
+      if (this._sel !== null && data[this._sel]) {
+        const d = data[this._sel];
+        const name = d.date.toLocaleString(lang, { month: 'long', year: 'numeric' });
+        detail = `<b>${name}</b><span>${num(d.kwh, 1)} kWh${hasPrice ? ` · ${eur(d.kwh * price)}` : ''}</span>`;
+      } else {
+        const total = data.reduce((s, d) => s + d.kwh, 0);
+        detail = `<b>${this._t('last', { n: data.length })}</b><span>${num(total, 0)} kWh${hasPrice ? ` · ${eur(total * price)}` : ''}</span>`;
+      }
+
+      let foot = '';
+      if (hasPrice) {
+        let p;
+        try {
+          p = new Intl.NumberFormat(loc, {
+            style: 'currency',
+            currency: 'EUR',
+            minimumFractionDigits: 2,
+            maximumFractionDigits: Math.round(price * 1000) % 10 ? 3 : 2,
+          }).format(price);
+        } catch (e) {
+          p = '€' + price;
+        }
+        foot = `<div class="foot">${this._t('at_price', { p })}</div>`;
+      }
+
+      body = `
+        <div class="detail">${detail}</div>
+        <div class="chart">
+          <div class="unit">kWh</div><div></div>
+          <div class="ylab">${ylab}</div>
+          <div class="plot">${grid}<div class="cols">${cols}</div></div>
+          <div></div>
+          <div class="xlab">${xlab}</div>
+        </div>
+        ${foot}`;
+    }
+
+    this.shadowRoot.innerHTML = `
+      <style>${EvMonthlyCostCard.styles}</style>
+      <ha-card>
+        ${title ? `<div class="title">${evcEsc(title)}</div>` : ''}
+        ${body}
+      </ha-card>`;
+  }
+}
+
+EvMonthlyCostCard.styles = `
+  :host { display: block; --evm-color: var(--graph-color-1, #4269d0); }
+  ha-card { border: none; box-shadow: none; padding: 16px; }
+  .title {
+    font-size: var(--ha-card-header-font-size, 22px); font-weight: 600; line-height: 1.25;
+    color: var(--ha-card-header-color, var(--primary-text-color)); margin-bottom: 10px;
+  }
+  .msg { color: var(--secondary-text-color); font-size: 14px; padding: 24px 0; text-align: center; }
+  .detail { display: flex; justify-content: space-between; gap: 8px; align-items: baseline; font-size: 14px;
+    color: var(--secondary-text-color); margin-bottom: 14px; }
+  .detail b { color: var(--primary-text-color); font-weight: 500; }
+  .chart { display: grid; grid-template-columns: 34px 1fr; grid-template-rows: auto 190px auto; }
+  .unit { font-size: 11px; color: var(--secondary-text-color); margin-bottom: 2px; }
+  .ylab { position: relative; margin-top: 20px; }
+  .ylab span { position: absolute; right: 6px; transform: translateY(50%); font-size: 11px;
+    color: var(--secondary-text-color); font-variant-numeric: tabular-nums; }
+  .plot { position: relative; margin-top: 20px; }
+  .gl { position: absolute; left: 0; right: 0; height: 1px; background: rgba(127, 127, 127, 0.2); }
+  .cols { position: absolute; inset: 0; display: flex; gap: 3px; }
+  .col { position: relative; flex: 1; min-width: 0; display: flex; justify-content: center; cursor: pointer;
+    -webkit-tap-highlight-color: transparent; }
+  .bar { position: absolute; bottom: 0; width: min(72%, 34px); box-sizing: border-box;
+    border: 1.5px solid var(--evm-color); border-bottom: none; border-radius: 5px 5px 0 0; }
+  .bar::before { content: ''; position: absolute; inset: 0; background: var(--evm-color); opacity: 0.35;
+    border-radius: 3px 3px 0 0; }
+  .col.cur .bar { border-style: dashed; border-bottom: none; }
+  .col.sel .bar::before { opacity: 0.75; }
+  .lbl { position: absolute; left: 50%; transform: translateX(-50%); white-space: nowrap;
+    font-size: 11px; font-weight: 500; color: var(--primary-text-color); font-variant-numeric: tabular-nums; }
+  .xlab { display: flex; gap: 3px; margin-top: 6px; }
+  .xlab span { flex: 1; min-width: 0; text-align: center; font-size: 11px; color: var(--secondary-text-color);
+    overflow: hidden; text-overflow: clip; white-space: nowrap; }
+  .foot { margin-top: 10px; font-size: 12px; color: var(--secondary-text-color); }
+`;
+
+if (!customElements.get('ev-monthly-cost-card')) {
+  customElements.define('ev-monthly-cost-card', EvMonthlyCostCard);
+  window.customCards = window.customCards || [];
+  window.customCards.push({
+    type: 'ev-monthly-cost-card',
+    name: 'EV Monthly Cost Card',
+    description: 'kWh per month from an energy sensor, with the cost in € above each bar.',
+    preview: false,
+    documentationURL: 'https://github.com/san-rod/ha-ev-charge-card',
+  });
 }
